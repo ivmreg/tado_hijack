@@ -646,7 +646,10 @@ activated manually or via Auto-Assist) and/or attach the `openWindow` object
 declares `ZoneState.open_window_detected` without an alias, `tado_hijack`
 rescues `openWindowDetected` into `open_window_detected`. The
 `cloud_open_window` sensor duck-types across both generations via
-`open_window_detected or open_window_attr is not None`.
+`open_window_detected or open_window_attr is not None` and runs through
+`CloudOpenWindowTracker` (`cloud_open_window_timeout_min`, default `15` min,
+`0` disables) so detections without an active `openWindow` countdown hold for
+the configured duration and auto-clear (suppressing lingering flags until reset).
 
 Why: Without duck-typing, every coordinator line would require
 if self.generation == GEN_X ... else ... — unmaintainable.
