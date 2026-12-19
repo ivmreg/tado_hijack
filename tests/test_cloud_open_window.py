@@ -8,6 +8,7 @@ from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
+import orjson
 import pytest
 
 from custom_components.tado_hijack.const import (
@@ -15,6 +16,7 @@ from custom_components.tado_hijack.const import (
     GEN_CLASSIC,
     GEN_X,
 )
+from custom_components.tado_hijack.helpers.client import TadoHijackClient
 from custom_components.tado_hijack.helpers.cloud_open_window import (
     CloudOpenWindowTracker,
 )
@@ -56,6 +58,32 @@ def _state(detected: bool, session: bool = False) -> Any:
         open_window_detected=detected,
         open_window_attr=SimpleNamespace() if session else None,
     )
+
+
+def _poll_zone_states(
+    monkeypatch: pytest.MonkeyPatch, zones: dict[str, Any]
+) -> dict[str, Any]:
+    """Run the real get_zone_states rescue against a raw zoneStates payload."""
+    client = TadoHijackClient.__new__(TadoHijackClient)
+    client._home_id = 1
+
+    class _FakeZoneState:
+        """tadoasync ZoneState stand-in allowing dynamic attributes."""
+
+        @staticmethod
+        def from_dict(data: Any) -> Any:
+            return SimpleNamespace(**(data if isinstance(data, dict) else {}))
+
+    monkeypatch.setattr(
+        "custom_components.tado_hijack.helpers.client.ZoneState", _FakeZoneState
+    )
+    monkeypatch.setattr(
+        client,
+        "_request",
+        AsyncMock(return_value=orjson.dumps({"zoneStates": zones}).decode()),
+    )
+    monkeypatch.setattr(client, "update_zone_data", AsyncMock())
+    return asyncio.run(client.get_zone_states())
 
 
 def test_poll_starts_hold_for_detection_only() -> None:
@@ -154,3 +182,60 @@ def test_disabled_timeout_clears_holds() -> None:
     asyncio.run(tracker.async_set_timeout_minutes(0))
     assert not tracker._holds
     assert not tracker._timers
+
+
+def test_get_zone_states_session_only_opens_tracker(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Raw openWindow session without the flag still reads as open."""
+    session = {"detectedBy": "ZONE", "timeoutInSeconds": 900}
+    states = _poll_zone_states(monkeypatch, {"1": {"openWindow": session}})
+    state = states["1"]
+    assert state.open_window_detected is False
+    assert state.open_window_attr == session
+    tracker, _, _ = _tracker()
+    tracker.note_zone_poll({"1": state})
+    assert tracker.is_open(1, state)
+
+
+def test_get_zone_states_flag_only_starts_hold(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    states = _poll_zone_states(monkeypatch, {"1": {"openWindowDetected": True}})
+    state = states["1"]
+    assert state.open_window_detected is True
+    assert state.open_window_attr is None
+    tracker, _, _ = _tracker()
+    tracker.note_zone_poll({"1": state})
+    assert 1 in tracker._holds
+    assert tracker.is_open(1, state)
+
+
+def test_get_zone_states_no_carriers_stays_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    states = _poll_zone_states(monkeypatch, {"1": {}})
+    state = states["1"]
+    assert state.open_window_detected is False
+    assert state.open_window_attr is None
+    tracker, _, _ = _tracker()
+    tracker.note_zone_poll({"1": state})
+    assert not tracker._holds
+    assert not tracker.is_open(1, state)
+
+
+def test_get_zone_states_session_clear_closes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    tracker, _, _ = _tracker()
+    opened = _poll_zone_states(
+        monkeypatch, {"1": {"openWindow": {"detectedBy": "ZONE"}}}
+    )
+    tracker.note_zone_poll({"1": opened["1"]})
+    assert tracker.is_open(1, opened["1"])
+    cleared = _poll_zone_states(monkeypatch, {"1": {"openWindow": None}})
+    state = cleared["1"]
+    assert state.open_window_attr is None
+    assert state.open_window_detected is False
+    tracker.note_zone_poll({"1": state})
+    assert not tracker.is_open(1, state)

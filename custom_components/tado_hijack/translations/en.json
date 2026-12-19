@@ -702,12 +702,14 @@
             "data": {
               "window_resume_batch": "Queue and delay send of resume schedule",
               "window_resume_batch_s": "Resume schedule batch window",
-              "offset_cal_window_settle_s": "Offset pause after window closes"
+              "offset_cal_window_settle_s": "Offset pause after window closes",
+              "cloud_open_window_timeout_min": "Cloud open window sensor hold (minutes)"
             },
             "data_description": {
               "window_resume_batch": "A linked HomeKit or Matter climate stays local on open, close, and timeout. A zone with no linked climate, including full cloud mode, sends one manual cloud off, and this option holds the cloud resume so those rooms share one batch. Default on.",
               "window_resume_batch_s": "Seconds to hold cloud resumes for zones with no linked climate. Rooms that close or time out within this window share one batch. Default 120. 0 sends on the next pass. Used only when queue-and-delay is on.",
-              "offset_cal_window_settle_s": "Threshold mode skips the zone while its window sensor is open. A calibration on an hour interval that comes due in that time waits as well. After the window closes, wait this long before measuring again so the TRV and the room sensor can settle. Default 300 seconds."
+              "offset_cal_window_settle_s": "Threshold mode skips the zone while its window sensor is open. A calibration on an hour interval that comes due in that time waits as well. After the window closes, wait this long before measuring again so the TRV and the room sensor can settle. Default 300 seconds.",
+              "cloud_open_window_timeout_min": "How long the cloud open-window sensor stays on locally after a detection. Local hold only: the Tado pause itself keeps using the zone's open-window detection timeout. 0 keeps the raw cloud flag."
             }
           },
           "offset": {
@@ -866,12 +868,14 @@
             "data": {
               "window_resume_batch": "Queue and delay send of resume schedule",
               "window_resume_batch_s": "Resume schedule batch window",
-              "offset_cal_window_settle_s": "Offset pause after window closes"
+              "offset_cal_window_settle_s": "Offset pause after window closes",
+              "cloud_open_window_timeout_min": "Cloud open window sensor hold (minutes)"
             },
             "data_description": {
               "window_resume_batch": "A linked HomeKit or Matter climate stays local on open, close, and timeout. A zone with no linked climate, including full cloud mode, sends one manual cloud off, and this option holds the cloud resume so those rooms share one batch. Default on.",
               "window_resume_batch_s": "Seconds to hold cloud resumes for zones with no linked climate. Rooms that close or time out within this window share one batch. Default 120. 0 sends on the next pass. Used only when queue-and-delay is on.",
-              "offset_cal_window_settle_s": "Threshold mode skips the zone while its window sensor is open. A calibration on an hour interval that comes due in that time waits as well. After the window closes, wait this long before measuring again so the TRV and the room sensor can settle. Default 300 seconds."
+              "offset_cal_window_settle_s": "Threshold mode skips the zone while its window sensor is open. A calibration on an hour interval that comes due in that time waits as well. After the window closes, wait this long before measuring again so the TRV and the room sensor can settle. Default 300 seconds.",
+              "cloud_open_window_timeout_min": "How long the cloud open-window sensor stays on locally after a detection. Local hold only: the Tado pause itself keeps using the zone's open-window detection timeout. 0 keeps the raw cloud flag."
             }
           },
           "offset": {

@@ -63,11 +63,18 @@ class TadoHijackClient(Tado):
         )
 
     async def get_zone_states(self) -> dict[str, ZoneState]:
-        """Zone states with the boiler flow temperature rescued.
+        """Zone states with the raw-only carriers rescued.
 
         tadoasync's ActivityDataPoints drops `boilerFlowTemperature` on
         OpenTherm homes, so the raw poll body is the only carrier. Attached
         per zone as a dynamic attribute like tadoasync's own enrichment.
+
+        Classic open-window detection has two raw carriers tadoasync drops
+        or conflates: the `openWindowDetected` flag and the `openWindow`
+        session object. The cloud honours the configured timeout and creates
+        the session while the flag may still be false/absent, so both are
+        rescued from the raw payload (`open_window_detected` and
+        `open_window_attr`); the raw payload stays authoritative.
         """
         response = await self._request(f"homes/{self._home_id}/zoneStates")
         obj = orjson.loads(response)
@@ -77,7 +84,9 @@ class TadoHijackClient(Tado):
         }
 
         for zone_id, zone_state in zone_states.items():
-            raw_zone = obj["zoneStates"].get(zone_id) or {}
+            raw_zone = obj["zoneStates"].get(zone_id)
+            if not isinstance(raw_zone, dict):
+                raw_zone = {}
             activity = raw_zone.get("activityDataPoints") or {}
             flow = (activity.get("boilerFlowTemperature") or {}).get("celsius")
             if flow is not None:
@@ -86,6 +95,10 @@ class TadoHijackClient(Tado):
             # tadoasync conflates non-None with True and update_zone_data()
             # resolves None to False, so the raw payload is authoritative.
             zone_state.open_window_detected = bool(raw_zone.get("openWindowDetected"))
+            # tadoasync drops the raw `openWindow` session object; rescue it
+            # as-is (None when absent/null) so the cloud open-window tracker
+            # and sensor see the session the cloud creates on its timeout.
+            cast(Any, zone_state).open_window_attr = raw_zone.get("openWindow")
 
         return zone_states
 
