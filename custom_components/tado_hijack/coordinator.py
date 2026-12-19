@@ -102,6 +102,8 @@ from .const import (
     THROTTLE_RECOVERY_INTERVAL_S,
     TIMETABLE_SELECT_MIXED,
     TIMETABLE_SEVEN_DAY,
+    TRANSIENT_BACKOFF_MAX_FACTOR,
+    TRANSIENT_BACKOFF_START_S,
     ZONE_TYPE_AIR_CONDITIONING,
     ZONE_TYPE_HEATING,
     ZONE_TYPE_HOT_WATER,
@@ -112,6 +114,7 @@ from .helpers.ac_overlay import pick_cap_value, resolve_ac_attr
 from .helpers.api_manager import TadoApiManager
 from .helpers.auth_manager import AuthManager
 from .helpers.availability_tracker import AvailabilityTracker
+from .helpers.cloud_open_window import CloudOpenWindowTracker
 from .helpers.data_manager import TadoDataManager, UnifiedDataProvider
 from .helpers.device_linker import get_climate_entity_id, update_serial_aliases
 from .helpers.entity_resolver import EntityResolver
@@ -187,7 +190,7 @@ from .helpers.timetable import (
 )
 from .helpers.utils import apply_jitter
 from .helpers.window_controller import WindowController
-from .helpers.zone_utils import get_zone_type
+from .helpers.zone_utils import get_zone_type, open_window_timeout_seconds
 from .lib.patches import get_handler
 from .models import CommandType, RateLimit, TadoCommand, TadoData
 
@@ -396,6 +399,7 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         self.local_proxy = LocalProxyManager(self)
         self.recovery_queue = LocalRecoveryQueue(self, self.availability_tracker)
         self.linked_resume = LinkedResume(self)
+        self.cloud_open_window = CloudOpenWindowTracker(self)
         self.offline_fallback = OfflineFallback(self)
         self.recovery_listener = LocalRecoveryListener(
             hass, self, self.availability_tracker, self.recovery_queue
@@ -421,6 +425,7 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         self._last_quota_reset: datetime | None = None
         self._last_remaining: int | None = None
         self._last_observed: datetime | None = None
+        self._consecutive_transient_errors = 0
         self._force_next_update: bool = False
         self._last_ac_swing: dict[int, str] = {}
 
@@ -442,6 +447,7 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
 
     async def async_setup(self) -> None:
         """Set up coordinator and load persistent state."""
+        await self.cloud_open_window.async_restore()
         tracker_data = await self.storage.async_get("reset_tracker")
         if tracker_data:
             self.reset_tracker.load_dict(tracker_data)
@@ -500,17 +506,8 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         self.api_manager.release_held()
 
     def get_open_window_timeout_seconds(self, zone_id: int) -> int:
-        """Resolve the open window timeout (optimistic > zone metadata).
-
-        Mirrors _get_owd_timeout in definitions.py; kept as a coordinator
-        method so the WindowController does not import definitions.
-        """
-        opt = self.optimistic.get_open_window(zone_id)
-        if opt is not None:
-            return int(opt)
-        zone = self.zones_meta.get(zone_id)
-        owd = getattr(zone, "open_window_detection", None)
-        return int(owd.timeout_in_seconds) if owd and owd.enabled else 0
+        """Resolve the open window timeout (optimistic > zone metadata)."""
+        return open_window_timeout_seconds(self, zone_id)
 
     def _save_reset_tracker(self) -> None:
         """Persist reset tracker state to storage."""
@@ -624,6 +621,7 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             self._force_next_update = False
             self.offline_fallback.note_call_failed(err)
             if self.data:
+                self._back_off_after_transient_error()
                 _LOGGER.warning("Tado API transient error, using cached data: %s", err)
                 return cast(TadoData, self.data)
             raise UpdateFailed(redact(f"Tado API error: {err}")) from None
@@ -631,8 +629,39 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             self._force_next_update = False
             _LOGGER.error("Unexpected error fetching Tado data: %s", err, exc_info=True)
             if self.data:
+                self._back_off_after_transient_error()
                 return cast(TadoData, self.data)
             raise UpdateFailed(redact(f"Unexpected error: {err}")) from None
+
+    def _back_off_after_transient_error(self) -> None:
+        """Escalate the poll interval after a failed fetch.
+
+        A failed fetch must not inherit the fast interval that was active
+        before the error: returning cached data would keep that interval
+        for the rest of the day. Backs off exponentially, capped, until a
+        fetch succeeds.
+        """
+        self._consecutive_transient_errors += 1
+        factor = min(
+            TRANSIENT_BACKOFF_MAX_FACTOR,
+            2 ** (self._consecutive_transient_errors - 1),
+        )
+        backoff_s = TRANSIENT_BACKOFF_START_S * factor
+        _LOGGER.warning(
+            "Backing off polling for %ds after %d consecutive fetch error(s)",
+            backoff_s,
+            self._consecutive_transient_errors,
+        )
+        self._set_update_interval(timedelta(seconds=backoff_s))
+
+    def _reset_transient_error_backoff(self) -> None:
+        """Clear the transient-error escalation after a successful fetch."""
+        if self._consecutive_transient_errors:
+            _LOGGER.debug(
+                "Fetch succeeded again after %d error(s), resuming normal interval",
+                self._consecutive_transient_errors,
+            )
+        self._consecutive_transient_errors = 0
 
     def _cached_data_if_poll_skipped(self) -> TadoData | None:
         """Return cached data when this cycle must not call Tado.
@@ -648,17 +677,11 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
                 "No data exists, allowing initial fetch despite disabled switch"
             )
 
-        if self.is_reduced_polling_logic_enabled:
-            conf = self._get_reduced_window_config()
-            if (
-                conf
-                and conf["interval"] == 0
-                and self._is_in_reduced_window(dt_util.now(), conf)
-            ):
-                _LOGGER.debug("In 0-polling window, skipping API call.")
-                if self.data:
-                    self.async_update_interval_local()
-                    return cast(TadoData, self.data)
+        if self._active_zero_window_conf() is not None:
+            _LOGGER.debug("In 0-polling window, skipping API call.")
+            if self.data:
+                self.async_update_interval_local()
+                return cast(TadoData, self.data)
 
         if (
             self._disable_polling_when_throttled
@@ -693,11 +716,18 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         )
         data.api_status = self.rate_limit.api_status
         self.offline_fallback.note_reachable()
+        self.window_controller.note_fresh_cloud_data()
+        self._reset_transient_error_backoff()
         self._adjust_interval_for_auto_quota()
         # Reset force flag only after a successful fetch
         self._force_next_update = False
         self._start_post_fetch_tasks()
         return cast(TadoData, data)
+
+    def note_zone_poll(self, states: dict[str, Any]) -> None:
+        """Fan a fresh zone-state observation out to the observers."""
+        self.linked_resume.note_zone_poll(states)
+        self.cloud_open_window.note_zone_poll(states)
 
     def _apply_fetched_metadata(self) -> None:
         """Copy zones, devices, and bridges from the fetch that just finished."""
@@ -762,27 +792,46 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             return max(THROTTLE_RECOVERY_INTERVAL_S, seconds_until_reset)
         return THROTTLE_RECOVERY_INTERVAL_S
 
+    def _active_zero_window_conf(self) -> dict[str, Any] | None:
+        """Reduced-window config while a 0-polling window is active now."""
+        if not self.is_reduced_polling_logic_enabled:
+            return None
+        conf = self._get_reduced_window_config()
+        if conf is None or conf.get("interval") != 0:
+            return None
+        return conf if self._is_in_reduced_window(dt_util.now(), conf) else None
+
+    def _zero_window_sleep_seconds(self, conf: dict[str, Any] | None) -> int | None:
+        """Seconds left in an active 0-polling window, or None."""
+        now = dt_util.now()
+        if not conf or conf.get("interval") != 0:
+            return None
+        if not self._is_in_reduced_window(now, conf):
+            return None
+
+        test_dt = now + timedelta(minutes=1)
+        next_reset = self.reset_tracker.get_next_reset_time()
+        while self._is_in_reduced_window(test_dt, conf) and test_dt < next_reset:
+            test_dt += timedelta(minutes=15)
+        diff = int((test_dt - now).total_seconds())
+        _LOGGER.debug("In 0-polling window. Sleeping for %ds.", diff)
+        return max(self._get_min_auto_quota_interval(), diff)
+
     def _handle_economy_window_interval(
         self, expected_hour: int | None, expected_minute: int | None
     ) -> int | None:
         """Handle polling interval during economy window."""
+        if not self.is_reduced_polling_logic_enabled:
+            return None
         conf = self._get_reduced_window_config()
-        now = dt_util.now()
-        if not conf or not self._is_in_reduced_window(now, conf):
+        if not conf or not self._is_in_reduced_window(dt_util.now(), conf):
             return None
 
-        reduced_interval = conf["interval"]
-        if reduced_interval == 0:
-            test_dt = now + timedelta(minutes=1)
-            next_reset = self.reset_tracker.get_next_reset_time()
-            while self._is_in_reduced_window(test_dt, conf) and test_dt < next_reset:
-                test_dt += timedelta(minutes=15)
-            diff = int((test_dt - now).total_seconds())
-            _LOGGER.debug("In 0-polling window. Sleeping for %ds.", diff)
-            return max(self._get_min_auto_quota_interval(), diff)
+        if conf["interval"] == 0:
+            return self._zero_window_sleep_seconds(conf)
 
-        _LOGGER.debug("In economy window. Using interval: %ds", reduced_interval)
-        return int(reduced_interval)
+        _LOGGER.debug("In economy window. Using interval: %ds", conf["interval"])
+        return int(conf["interval"])
 
     def _handle_budget_exhausted(
         self, safety_reserve: int, expected_hour: int | None = None
@@ -845,8 +894,15 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             self.reset_tracker.get_next_reset_time()
         )
 
-        # 1. Throttling (Highest Priority)
+        # 1. Throttling (Highest Priority). An active zero window still
+        # wins: recovery polls would burn the last remaining calls.
         if self.rate_limit.is_throttled:
+            if (
+                sleep := self._zero_window_sleep_seconds(
+                    self._active_zero_window_conf()
+                )
+            ) is not None:
+                return sleep
             return self._handle_throttled_interval(seconds_until_reset)
 
         # 2. Economy Window (if active)
@@ -1143,6 +1199,8 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         self.hot_water_duration.shutdown()
         self.window_controller.shutdown()
         self.linked_resume.shutdown()
+        self.cloud_open_window.shutdown()
+
         self.offline_fallback.shutdown()
         self.recovery_listener.shutdown()
         self.availability_tracker.shutdown()
@@ -1242,6 +1300,7 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             self.data.home_state = await self._tado.get_home_state()
         if "zone" in types:
             self.data.zone_states = await self._tado.get_zone_states()
+            self.note_zone_poll(self.data.zone_states)
 
         self.update_rate_limit_local(silent=False)
 
@@ -1940,14 +1999,15 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         self.async_update_listeners()
 
     def async_update_interval_local(self) -> None:
-        """Recalculate and set the update interval immediately."""
-        new_interval_s = self._calculate_auto_quota_interval()
+        """Recalculate and set the update interval immediately.
+
+        Delegates to _adjust_interval_for_auto_quota so proxy jitter is
+        applied here too, not only after a fetch.
+        """
         if not self.is_polling_enabled:
             self._set_update_interval(None)
-        elif new_interval_s is None:
-            self._set_update_interval(self._base_poll_interval())
-        else:
-            self._set_update_interval(timedelta(seconds=new_interval_s))
+            return
+        self._adjust_interval_for_auto_quota()
 
     async def async_set_child_lock(self, serial_no: str, enabled: bool) -> None:
         """Set child lock for a device."""
@@ -2977,7 +3037,46 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             return overlay_mode, duration, None
         return None, None, await self.async_default_termination(zone_id)
 
-    async def async_set_zone_overlay(
+    def _queue_zone_overlay_command(
+        self,
+        zone_id: int,
+        *,
+        data: dict[str, Any],
+        power: str,
+        temperature: float | None,
+        duration: int | None,
+        is_boost: bool = False,
+    ) -> None:
+        """Rollback-safe, recovery-tracked queue of one SET_OVERLAY.
+
+        Shared by the single-zone and batch overlay paths. Boost writes pass
+        ``rollback_context=None`` — state is left to the next poll.
+        """
+        old_state = (
+            None
+            if is_boost
+            else patch_zone_overlay(self.data.zone_states.get(str(zone_id)), data)
+        )
+        self.offline_fallback.remember_manual(
+            zone_id, power=power, temperature=temperature
+        )
+        self.api_manager.queue_command(
+            f"zone_{zone_id}",
+            TadoCommand(
+                CommandType.SET_OVERLAY,
+                zone_id=zone_id,
+                data=data,
+                rollback_context=old_state,
+            ),
+        )
+        self.recovery_queue.capture_overlay(
+            zone_id,
+            power=power,
+            temperature=temperature,
+            expiry_s=float(duration * 60) if duration else None,
+        )
+
+    async def async_set_zone_overlay(  # noqa: PLR0913 -- 11 args, HA-service surface
         self,
         zone_id: int,
         power: str = "ON",
@@ -2989,8 +3088,14 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         optimistic_value: bool = True,
         refresh_after: bool = False,
         additional_setting_fields: dict[str, Any] | None = None,
+        *,
+        is_boost: bool = False,
     ) -> None:
-        """Set a manual overlay with timer/duration support."""
+        """Set a manual overlay with timer/duration support.
+
+        `is_boost` requests a native single-room boost overlay; the builder
+        only honours it for Tado X rooms.
+        """
         final_temp = self._resolve_zone_temperature(zone_id, temperature, power)
         await self.offline_fallback.async_take_manual(zone_id, power, final_temp)
 
@@ -3014,42 +3119,49 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             supports_temp=self.supports_temperature(zone_id),
             additional_setting_fields=additional_setting_fields,
             termination=termination,
+            is_boost=is_boost,
         )
 
-        old_state = patch_zone_overlay(self.data.zone_states.get(str(zone_id)), data)
-
-        self.optimistic.apply_zone_state(
+        self._queue_zone_overlay_command(
             zone_id,
-            optimistic_value,
-            fields=ZoneOverlayFields(
-                power=power,
-                temperature=final_temp,
-                ac_mode=ac_mode,
-            ),
-        )
-        self.async_update_listeners()
-        self.offline_fallback.remember_manual(
-            zone_id, power=power, temperature=final_temp
-        )
-
-        self.api_manager.queue_command(
-            f"zone_{zone_id}",
-            TadoCommand(
-                CommandType.SET_OVERLAY,
-                zone_id=zone_id,
-                data=data,
-                rollback_context=old_state,
-            ),
-        )
-
-        self.recovery_queue.capture_overlay(
-            zone_id,
+            data=data,
             power=power,
             temperature=final_temp,
-            expiry_s=float(duration * 60) if duration else None,
+            duration=duration,
+            is_boost=is_boost,
         )
+        if not is_boost:  # boost writes leave state to the next poll
+            self.optimistic.apply_zone_state(
+                zone_id,
+                optimistic_value,
+                fields=ZoneOverlayFields(
+                    power=power,
+                    temperature=final_temp,
+                    ac_mode=ac_mode,
+                ),
+            )
+        self.async_update_listeners()
 
         self._handle_overlay_side_effects(duration, overlay_mode, refresh_after)
+
+    def _paint_batched_overlays(
+        self,
+        zone_ids: list[int],
+        power: str,
+        temperature: float | None,
+        ac_mode: str | None,
+    ) -> None:
+        """Optimistically paint the queued overlay before the API write."""
+        for zone_id in zone_ids:
+            self.optimistic.apply_zone_state(
+                zone_id,
+                overlay=True,
+                fields=ZoneOverlayFields(
+                    power=power,
+                    temperature=temperature,
+                    ac_mode=ac_mode,
+                ),
+            )
 
     async def async_set_multiple_zone_overlays(
         self,
@@ -3062,6 +3174,8 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
         ac_mode: str | None = None,
         refresh_after: bool = False,
         additional_setting_fields: dict[str, Any] | None = None,
+        *,
+        is_boost: bool = False,
     ) -> None:
         """Set manual overlays for multiple zones in a single batched process."""
         if not zone_ids:
@@ -3079,6 +3193,7 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
                         ac_mode=ac_mode,
                         refresh_after=refresh_after,
                         additional_setting_fields=additional_setting_fields,
+                        is_boost=is_boost,
                     )
             return
 
@@ -3088,16 +3203,8 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
             overlay_mode or "default",
         )
 
-        for zone_id in zone_ids:
-            self.optimistic.apply_zone_state(
-                zone_id,
-                overlay=True,
-                fields=ZoneOverlayFields(
-                    power=power,
-                    temperature=temperature,
-                    ac_mode=ac_mode,
-                ),
-            )
+        if not is_boost:  # boost writes leave state to the next poll
+            self._paint_batched_overlays(zone_ids, power, temperature, ac_mode)
         self.async_update_listeners()
 
         for zone_id in zone_ids:
@@ -3126,30 +3233,16 @@ class TadoDataUpdateCoordinator(OffsetCalSchedulerMixin, DataUpdateCoordinator[A
                 supports_temp=self.supports_temperature(zone_id),
                 additional_setting_fields=zone_additional,
                 termination=termination,
+                is_boost=is_boost,
             )
 
-            old_state = patch_zone_overlay(
-                self.data.zone_states.get(str(zone_id)), data
-            )
-            self.offline_fallback.remember_manual(
-                zone_id, power=power, temperature=zone_temp
-            )
-
-            self.api_manager.queue_command(
-                f"zone_{zone_id}",
-                TadoCommand(
-                    CommandType.SET_OVERLAY,
-                    zone_id=zone_id,
-                    data=data,
-                    rollback_context=old_state,
-                ),
-            )
-
-            self.recovery_queue.capture_overlay(
+            self._queue_zone_overlay_command(
                 zone_id,
+                data=data,
                 power=power,
                 temperature=zone_temp,
-                expiry_s=float(duration * 60) if duration else None,
+                duration=duration,
+                is_boost=is_boost,
             )
 
         self._handle_overlay_side_effects(duration, overlay_mode, refresh_after)

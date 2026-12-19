@@ -53,6 +53,8 @@ CONF_FEATURE_DEW_POINT: Final = "feature_dew_point"
 CONF_FEATURE_FLOW_TEMP: Final = "feature_flow_temperature_optimization"
 CONF_FEATURE_ZONE_CIRCUIT: Final = "feature_zone_circuit"
 CONF_FEATURE_MOLD_DETECTION: Final = "feature_mold_detection"
+CONF_FEATURE_BRIDGE_FLOW_TEMP: Final = "feature_bridge_flow_temp"
+CONF_BRIDGE_AUTH_KEY: Final = "bridge_auth_key"
 CONF_OUTDOOR_WEATHER_ENTITY: Final = "outdoor_weather_entity"
 CONF_OUTDOOR_TEMP_ENTITY: Final = "outdoor_sensor_temp"
 CONF_OUTDOOR_HUMIDITY_ENTITY: Final = "outdoor_sensor_humidity"
@@ -102,6 +104,10 @@ DEFAULT_LINKED_RESUME_DELAY_S: Final = 120
 MAX_LINKED_RESUME_DELAY_S: Final = 3600
 MAX_WINDOW_CONTACTS: Final = 8
 WINDOW_CONTACTS: Final = "window_contacts"
+CONF_CLOUD_OPEN_WINDOW_TIMEOUT_MIN: Final = "cloud_open_window_timeout_min"
+DEFAULT_CLOUD_OPEN_WINDOW_TIMEOUT_MIN: Final = 15
+MIN_CLOUD_OPEN_WINDOW_TIMEOUT_MIN: Final = 0
+MAX_CLOUD_OPEN_WINDOW_TIMEOUT_MIN: Final = 1440
 CONF_OFFSET_CAL_INTERVAL: Final = "offset_cal_interval"
 CONF_OFFSET_CAL_SPREAD_THRESHOLD: Final = "offset_cal_spread_threshold"
 CONF_ZONE_OFFSET_CAL_INTERVALS: Final = "zone_offset_cal_intervals"
@@ -205,6 +211,10 @@ DEFAULT_FEATURE_DEW_POINT: Final = True
 DEFAULT_FEATURE_FLOW_TEMP: Final = False
 DEFAULT_FEATURE_ZONE_CIRCUIT: Final = False
 DEFAULT_FEATURE_MOLD_DETECTION: Final = True
+DEFAULT_FEATURE_BRIDGE_FLOW_TEMP: Final = False
+# Floor for the authKey bridge poll. The call is outside the OAuth quota,
+# but a misconfigured key must not turn into a tight retry loop.
+BRIDGE_WIRING_MIN_POLL_S: Final = 300
 DEFAULT_VENTILATION_AH_THRESHOLD: Final = 1.0  # g/m³
 
 # Quota Safety Reserve Limits
@@ -363,6 +373,10 @@ API_RESET_MIN_PLANNING_HOURS: Final = 20  # Minimum hours to plan ahead (conserv
 API_RESET_PATTERN_THRESHOLD: Final = 2  # Consecutive resets needed to learn pattern
 API_RESET_HISTORY_SIZE: Final = 5  # Number of resets to keep in history
 THROTTLE_RECOVERY_INTERVAL_S: Final = 900  # 15 minutes (Recovery check when throttled)
+# Exponential backoff after a transient fetch error: 300 s doubling per
+# consecutive failure, capped at TRANSIENT_BACKOFF_MAX_FACTOR.
+TRANSIENT_BACKOFF_START_S: Final = 300
+TRANSIENT_BACKOFF_MAX_FACTOR: Final = 8
 RETRY_AFTER_MIN_S: Final = 30
 RETRY_AFTER_MAX_S: Final = 86400  # 24h
 RETRY_AFTER_DEFAULT_S: Final = THROTTLE_RECOVERY_INTERVAL_S
@@ -458,6 +472,7 @@ SERIAL_REDACT_MARK: Final = "..."
 DIAGNOSTICS_REDACTED_PLACEHOLDER: Final = "**REDACTED**"
 DIAGNOSTICS_TO_REDACT_CONFIG_KEYS: Final = {
     CONF_REFRESH_TOKEN,
+    CONF_BRIDGE_AUTH_KEY,
     "user_code",
     "home_id",
 }

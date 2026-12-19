@@ -626,7 +626,7 @@ Global controls for the home. Classic links them to the Internet Bridge. Tado X 
 | `button.tado_{home}_boost_all_zones` | Button | cloud | One bulk call. Classic overlay at 25°C. Tado X is `quickActions/boost` with no temperature in the body. |
 | `button.tado_{home}_full_manual_poll` | Button | cloud | **Expensive:** Forced sync of metadata, states, offsets, away temps, active timetable types (classic), and weekly plans (1 GET per compatible zone for each of those; no bulk timetable/plan endpoint). |
 | `sensor.tado_{home}_api_limit` | Sensor | cloud | Limit from the last `RateLimit-Policy` header. `0` until a header arrives. |
-| `sensor.tado_{home}_boiler_flow_temperature` | Sensor | cloud | Boiler flow temperature (°C) rescued from the zone poll. Created when any zone reports a flow temperature. |
+| `sensor.tado_{home}_boiler_flow_temperature` | Sensor | cloud | Boiler flow temperature (°C) rescued from the zone poll. Created when any zone reports a flow temperature. With the bridge flow temperature option on, the authKey wiring state acts as a fallback (e.g. Bosch EMS boilers the cloud never reports). |
 | `sensor.tado_{home}_current_flow_temperature` | Sensor | cloud | **Tado X OpenTherm:** Auto-adapted flow temperature. Only exists while Flow Temperature Optimization is on; `unknown` while adaptation is off. |
 | `sensor.tado_{home}_api_remaining` | Sensor | cloud | **API Gold:** Your remaining daily call budget. |
 | `sensor.tado_{home}_api_status` | Sensor | cloud | Real-time health (`connected`, `throttled`, `rate_limited`). |
@@ -744,7 +744,7 @@ Zone-level controls. Many of these are cloud-only features that HomeKit does not
 | `select.horizontal_swing` | Select | cloud | **v3 AC Only:** Horizontal swing control (ON/OFF or position modes). |
 | `sensor.zone_mode` | Sensor | cloud | **Mode:** Current operating mode: `schedule`, `manual`, `boost`, `off`. Classic: boost detected via 25°C setpoint. Tado X: native boost field. Heating and AC zones only. |
 | `sensor.heating_power` | Sensor | cloud | Zone heating power % from the room poll. |
-| `binary_sensor.cloud_open_window` | Binary Sensor | cloud | `ON` while Tado's own open-window detection is active in the zone/room, from the regular zone poll (no extra API calls). Tado X reads `openWindow.activated`; classic zones attach the `openWindow` object only while a detection runs. Only created when the daily API limit is at least 1000 — on a tight budget the zone poll is slower than the short detection window (see docs/QUOTA_100.md). |
+| `binary_sensor.cloud_open_window` | Binary Sensor | cloud | `ON` while Tado's own open-window detection is active in the zone/room, from the regular zone poll (no extra API calls). Tado X reads `openWindow.activated`; classic zones attach the `openWindow` object only while a detection runs, and without Auto-Assist mirror the raw `openWindowDetected` flag for `cloud_open_window_timeout` minutes (default 15, 0 = raw flag) before clearing locally. Only created when the daily API limit is at least 1000 — on a tight budget the zone poll is slower than the short detection window (see docs/QUOTA_100.md). |
 | `sensor.temperature` | Sensor | cloud | Cloud zone temperature (°C) from the zone poll. In full cloud mode this is the only standalone temperature entity for the zone. |
 | `sensor.humidity` | Sensor | cloud | Cloud zone humidity. |
 | `sensor.dew_point` | Sensor | local | **Climate:** Dew point (°C), Magnus, from the temperature and humidity chains above. Enabled via _Dew Point Sensor_. |
@@ -807,7 +807,7 @@ For advanced automation, use these services. All manual control services feature
 | `tado_hijack.turn_off_all_zones`    | Turn off all zones instantly.                                                                                                | **1 call** (bulk)    | **1 call** (bulk)    |
 | `tado_hijack.boost_all_zones`       | Classic: one overlay at 25°C. Tado X: one `quickActions/boost`, no temperature in the body.                                  | **1 call** (bulk)    | **1 call** (bulk)    |
 | `tado_hijack.resume_all_schedules`  | Restore Smart Schedule across all zones.                                                                                     | **1 call** (bulk)    | **1 call** (bulk)    |
-| `tado_hijack.set_mode`              | Set mode, temperature, and termination. Supports `hvac_mode` (auto, heat, off) and `overlay` (manual, next_block, presence). | **1 call** (one debounce window) | **1** `quickActions` when the batch is every heating zone on the same boost, off, or resume; otherwise **1** `manualControl` per room |
+| `tado_hijack.set_mode`              | Set mode, temperature, and termination. Supports `hvac_mode` (auto, heat, off) and `overlay` (manual, next_block, presence). Optional `boost: true` (Tado X heating only, live-test) sends the overlay as a native single-room boost. | **1 call** (one debounce window) | **1** `quickActions` when the batch is every heating zone on the same boost, off, or resume; otherwise **1** `manualControl` per room |
 | `tado_hijack.set_mode_all_zones`    | Targets all HEATING and/or AC zones at once using `hvac_mode`.                                                               | **1 call** (bulk overlay) | **1** if every room matches a quickAction; else **N** `manualControl` |
 | `tado_hijack.set_water_heater_mode` | Set `operation_mode` and temperature for hot water. Tado X `duration` and `next_block` are held locally, then return to the schedule, or to off when the programmer was forced off. | **1 call** (v3)      | **1**, plus a boost refresh every 50 min while a long ON hold is active |
 | `tado_hijack.add_meter_reading`     | Upload a meter reading (integer) to Tado Energy IQ. Optional `date` backfills a historic reading; defaults to today.         | **1 call**           | **1 call**           |
@@ -872,6 +872,23 @@ data:
   overlay: "manual"
   duration: 15
   refresh_after: false
+```
+
+<br>
+
+**Native Single-Room Boost (Tado X only, live-test):**
+
+`boost: true` asks the Tado X API to treat the manual overlay as a native boost (`isBoost: true`) so the room shows as **Boost** — not **Manual** — in the Tado app. Without `temperature` it heats to 30 °C; an explicit temperature is kept (a mixed overlay the app may render oddly). Experimental: the flag is unverified against the live API, and the write may be accepted but silently treated as a plain Manual overlay. Ignored on classic homes and non-heating zones.
+
+```yaml
+service: tado_hijack.set_mode
+data:
+  entity_id: climate.bathroom
+  hvac_mode: "heat"
+  overlay: "manual"
+  duration: 15
+  boost: true
+  refresh_after: true
 ```
 
 <br>

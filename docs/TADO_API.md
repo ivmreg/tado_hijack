@@ -457,6 +457,21 @@ falls back to MANUAL on rejection — manualControl silently ignores
 unsupported types. The quick-action boost sets `isBoost: true` server-side
 via `POST quickActions/boost`, not through this payload.
 
+Live-test extension (issue #218, behind the `tado_hijack.set_mode`
+`boost: true` service flag): `async_set_manual_control` accepts an
+optional keyword `is_boost`. When True, the ON-power setting sends
+`isBoost: true` instead of `isBoost: false` (and, with no explicit
+temperature, the room target becomes the X heating maximum, 30 °C); the
+OFF-power payload keeps `isBoost: false` — a boost is never signalled with
+power OFF. Whether the Hops API honours
+a **client-set** `isBoost: true` is UNVERIFIED: every recorded payload
+carries `isBoost: false` and manualControl is known to silently ignore
+unsupported input, so the room may simply appear as a plain Manual overlay
+(read side: expect `boostMode` to appear in `GET rooms` only if the server
+accepts the flag; PyTado passing an `m_boost` parameter suggests the
+schema supports it). Do not rely on this path until the maintainer has
+confirmed the behaviour live.
+
 #### async_resume_schedule(room_id: int) -> Any
 
 DELETE: rooms/{room_id}/manualControl
@@ -630,11 +645,7 @@ so both generations expose the same attributes:
   field is typed Any, so pydantic keeps it a plain dict; the getter handles
   the dict and an object form.
 
-The classic ZoneState carries no openWindowDetected flag (that field only
-exists in the mobile API); a classic zone signals an active detection purely
-by attaching the openWindow object to the zone state, which tadoasync lifts
-into open_window_attr. The cloud_open_window sensor therefore duck-types:
-open_window_detected (X) or open_window_attr is not None (classic).
+The classic ZoneState carries an `openWindowDetected` flag that tadoasync drops (no field alias, and its resolver conflates non-None with True), so the client enforces the exact bool from the raw `zoneStates` payload after `update_zone_data`. A classic zone also signals an active Auto-Assist session by attaching the `openWindow` object to the zone state, which tadoasync lifts into open_window_attr. The cloud_open_window sensor therefore duck-types: open_window_detected (X and raw classic flag) or open_window_attr is not None (classic session). On classic, the tracker in `helpers/cloud_open_window.py` wraps the raw flag with the configured hold timeout.
 
 Why: Without duck-typing, every coordinator line would require
 if self.generation == GEN_X ... else ... — unmaintainable.
@@ -900,9 +911,12 @@ only the endpoints outside that coverage:
 | EIQ | POST | energy-insights.tado.com homes/{id}/meterReadings | Submit meter reading |
 | OAuth2 | POST | login.tado.com/oauth2/token | Token refresh |
 | OAuth2 | POST | login.tado.com/oauth2/device_authorize | Device authorization flow |
+| Bridge API | GET | my.tado.com/api/v2/homeByBridge/{bridgeSerial}/boilerWiringInstallationState?authKey= | Wiring state incl. measured boiler output temperature. authKey from the device label, no OAuth, outside the cloud quota. Source for the opt-in bridge flow temperature (Discussion #219, EMS/UBA_BUS boilers). Spec: `security: []`, used by the model-selector webapp and installer app |
 
 # Revision History
 
+- 7 December 2026: Bridge API surface documented (homeByBridge wiring
+  state, Discussion #219); helpers/bridge_wiring.py added.
 - Commit 7166d36: original draft of this file. That stamp is not a current
   verification.
 - 4 October 2026: library pin, User-Agent, rate-limit header names, classic

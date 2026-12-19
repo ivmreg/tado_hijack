@@ -1,3 +1,207 @@
+## [5.15.0-dev.4](https://github.com/banter240/tado_hijack/compare/v5.15.0-dev.3...v5.15.0-dev.4) (2026-12-13)
+
+### ✨ New Features
+
+* feat(sensors): expose mountingState for Tado X devices (#236)
+
+  The mounting_state diagnostic sensor existed for classic only. Tado X
+  carries the same information in the roomsAndDevices metadata snapshot,
+  but TadoXDevice did not parse it, so an X valve that lost or redid its
+  calibration was invisible in Home Assistant (#236) — the reporter
+  watched a head self-recalibrate (full motor travel, wrench icon) with
+  normal battery, connection and Matter uptime throughout.
+
+  TadoXDevice gains mounting_state (alias "mountingState"), a plain
+  string on X (e.g. "CALIBRATED"), unlike classic's
+  mountingStateWithError {value, timestamp} object. _get_mounting_state
+  is now generation-aware — classic keeps reading
+  mounting_state_with_error, X reads mounting_state — and the sensor
+  registration opens to GEN_X. Zero extra API calls: the field rides the
+  existing metadata snapshot; the 24 h sync cadence stays, and the docs
+  now mention automating the existing metadata refresh button to catch
+  short recalibrations (one call per press).
+
+  Pydantic previously dropped the field silently, so older payloads
+  simply leave the entity unsupported; no migration needed. Dummy-device
+  duck typing yields None and stays unsupported as before.
+
+  Reporter-documented caveat: non-CALIBRATED sample values are not yet
+  captured by anyone — the reporter's head recalibrates unprompted and
+  he could not observe a non-CALIBRATED value in HA before this change.
+  The value is displayed raw either way; if the live API turns out to
+  send an object instead of a string, TadoXDevice parsing rejects it and
+  the entity reports unsupported rather than lying.
+
+### 📚 Documentation
+
+* docs(boost): tighten the isBoost comments and ignore the lumo workspace
+
+  Pure wording on comments introduced with the boost write (#218):
+  overlay_builder states the room_id discriminator rule in two lines
+  above the branch it explains, the executor drops the redundant
+  "issue #218" tag (the commit references it), services says what the
+  fallback does instead of restating the flag semantics. No code
+  change.
+
+  .gitignore learns the .lumo AI workspace directory, next to the
+  existing opencode.jsonc entry.
+
+## [5.15.0-dev.3](https://github.com/banter240/tado_hijack/compare/v5.15.0-dev.2...v5.15.0-dev.3) (2026-12-13)
+
+### ✨ New Features
+
+* feat(tadox): optional native single-zone boost write (untested, hardware-gated)
+
+  Opt-in behind the tado_hijack.set_mode service flag `boost: true`
+  (Tado X heating rooms only; ignored gracefully elsewhere):
+
+  - tadox_api: async_set_manual_control gains keyword-only `is_boost`;
+    ON-power normal path keeps `isBoost: false` byte-identical, boost
+    sends `isBoost: true`; OFF always sends `isBoost: false` (recorded
+    shape, never a boost with power OFF)
+  - overlay_builder/coordinator: thread `is_boost` into the merged
+    overlay setting (`isBoost`) so the Tado X executor can act on it;
+    the builder enforces the X-only room_id discriminator, so classic
+    (v3) overlay bodies never carry the key
+  - tadox executor: pass is_boost through to manualControl, skip the
+    optimistic manual-overlay paint for boost writes (avoids a
+    Manual->Boost flicker; read-back should show boostMode), and never
+    fold isBoost zones into house-wide quickActions/boost — the quick
+    action would silently replace the requested TIMER/MANUAL termination
+  - services: `boost` service field (boolean selector); defaults the
+    temperature to 30C (TEMP_MAX_HEATING_X) when unset, keeps an explicit
+    temperature as a mixed overlay with an info log; debug log when the
+    flag is set but not applicable
+  - translations (en/de/cs), README set_mode docs, TADO_API.md 4.2
+    (marks client-set isBoost as UNVERIFIED against the live API)
+  - tests: payload shapes incl. key order, executor passthrough,
+    quick-action exclusion, X-only builder gate, service gating
+
+### 🐛 Bug Fixes
+
+* fix(resume): make the linked-resume hold visible and loggable (#235)
+
+  Two compounding causes made the per-zone "resume schedule" button look
+  dead on a HomeKit-linked setup (nothing in the log, no API call):
+
+  1. Broken log inheritance. get_redacted_logger pinned INFO on every
+     child logger at import time, so logger.set_level on the integration
+     domain never reached helpers.* — debug lines were structurally
+     invisible. Only the domain root (and tadoasync) pins a level now;
+     set_redacted_log_level additionally releases levels pinned by the
+     previous code so upgraded installs recover inheritance.
+
+  2. Silent linked-resume holds. The deliberate 120 s delay (design,
+     #157) before the cloud resume was announced only at DEBUG, and a
+     hold that expired before the resume was ever sent dropped without
+     any trace — the zone stayed on its overlay indefinitely. The hold
+     announcement is now INFO, and an expired-without-send drop warns
+     with an actionable hint (press resume again / lower
+     linked_resume_delay_s). Hold semantics themselves are unchanged.
+
+  Six tests pin the visibility contract and the inheritance behaviour.
+
+  Refs #235
+
+## [5.15.0-dev.2](https://github.com/banter240/tado_hijack/compare/v5.15.0-dev.1...v5.15.0-dev.2) (2026-12-07)
+
+### ✨ New Features
+
+* feat(sensors): read boiler flow temperature from the Internet Bridge
+
+  Classic homes normally report the measured boiler flow temperature in
+  activityDataPoints.boilerFlowTemperature of the regular zone-states
+  poll, but boilers on proprietary buses (Bosch EMS, eBUS) never deliver
+  that field. Those homes sit without a flow reading even though the
+  Tado app shows one.
+
+  The app reads the value from the bridge-scoped API surface instead:
+  GET /api/v2/homeByBridge/{serial}/boilerWiringInstallationState,
+  authenticated with the authKey printed on the Internet Bridge rather
+  than the OAuth token, so the call sits outside the cloud quota. New
+  lib/bridge_wiring_api.py wraps it in the TadoXApi style: plain GET,
+  10 s timeout, defensive parse into a frozen BridgeWiringState, with
+  credential rejections (401/403/404) mapped to TadoCredentialError and
+  everything transient to TadoCommunicationError.
+
+  Opt-in via feature_bridge_flow_temp (default off) plus bridge_auth_key
+  in the options flow; the serial resolves from regular device metadata
+  and is never typed. The poll rides the classic slow track with a five
+  minute floor and zero quota cost, latches off after one credential
+  warning, and keeps the last state on transient errors - the same
+  semantics as the Tado X flow-temp fetch. Classic only; Tado X never
+  schedules it.
+
+  _find_boiler_flow_temp falls back to the wiring state (zone poll wins
+  when present) and two diagnostics arrive with the first state:
+  boiler_therm_interface (OPENTHERM/UBA_BUS, unknown values warn once)
+  and boiler_wiring_connected. The authKey is redacted at every layer -
+  URL and JSON log patterns, hard-redact keys, the HA config redaction
+  list - and a poison regression test walks the full diagnostics
+  pipeline in both casings. Translations en/de/cs; README, FEATURES,
+  TADO_API updated.
+
+## [5.15.0-dev.1](https://github.com/banter240/tado_hijack/compare/v5.14.1-dev.2...v5.15.0-dev.1) (2026-12-06)
+
+### ✨ New Features
+
+* feat(window): rescue classic openWindowDetected with auto-clear timeout
+
+  Adapted from PR #230 (https://github.com/banter240/tado_hijack/pull/230),
+  reworked to house conventions.
+
+  Without Auto-Assist, classic homes report openWindowDetected: true with
+
+### 🐛 Bug Fixes
+
+* fix(window): keep restored pre-state until a fresh cloud poll (#229)
+
+  A quick close -> re-open -> close sequence after a local-only restore
+  could capture the integration's own window-off as the new pre-state:
+  the restore cleared the optimistic state and popped the snapshot, so the
+  re-open fell back to a stale cloud poll that still showed the zone OFF
+  (from our own window off). Every later close then 'restored' the zone to
+  OFF indefinitely.
+
+  - _async_finish_local/_async_resume (local, no cloud resume): mark the
+    snapshot restored=True instead of popping it
+  - _async_ensure_off: reuse a restored snapshot on re-open instead of
+    capturing fresh (and possibly stale) state
+  - _capture_pre_state_guarded: never accept our own window-off as a
+    pre-state while an episode is active
+  - note_fresh_cloud_data (after each successful full fetch): drop
+    restored snapshots once the cloud mirrors reality again
+  - restored flag round-trips through persistence (HA restart mid-flap)
+
+## [5.14.1-dev.2](https://github.com/banter240/tado_hijack/compare/v5.14.1-dev.1...v5.14.1-dev.2) (2026-12-05)
+
+### 🐛 Bug Fixes
+
+* fix(quota): back off on transient fetch errors and honor zero window when throttled
+
+  API calls could spike and exhaust the daily quota overnight (#226):
+
+  1. Transient fetch errors (TimeoutError, TadoError, aiohttp ClientError)
+     returned cached data without adjusting update_interval, so a fast
+     interval from before the error kept firing until HA was restarted.
+     Failed fetches now escalate an exponential backoff (300 s doubling,
+     capped at 40 min); a successful fetch resets it.
+
+  2. The throttled priority in _calculate_auto_quota_interval locked the
+     interval to THROTTLE_RECOVERY_INTERVAL_S (900 s), bypassing an active
+     0-polling window. An active zero window now wins over throttling and
+     sleeps to the window end.
+
+  Consolidations:
+  - _active_zero_window_conf/_zero_window_sleep_seconds are the shared
+    predicate for the zero window (fetch skip, economy handler, throttle
+    path)
+  - async_update_interval_local delegates to _adjust_interval_for_auto_quota
+    so proxy jitter applies at every call site
+
+  Adds tests/test_polling_intervals.py covering the backoff escalation,
+  cap and reset, the throttled-vs-zero-window priority, and the predicate.
+
 ## [5.14.1-dev.1](https://github.com/banter240/tado_hijack/compare/v5.14.0...v5.14.1-dev.1) (2026-12-03)
 
 ### 🐛 Bug Fixes
